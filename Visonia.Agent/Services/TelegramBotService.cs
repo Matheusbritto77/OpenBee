@@ -1,0 +1,287 @@
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using OpenBee.Agent.Configuration;
+
+namespace OpenBee.Agent.Services;
+
+public sealed class TelegramBotService : IDisposable
+{
+    private readonly AgentOptions _options;
+    private readonly HttpClient _httpClient;
+    private readonly ScreenCaptureService _captureService;
+    private readonly Func<string, CancellationToken, Task<string>> _promptHandler;
+    private long _updateOffset;
+    private bool _started;
+    private readonly string _baseUrl;
+
+    public TelegramBotService(
+        AgentOptions options,
+        HttpClient httpClient,
+        ScreenCaptureService captureService,
+        Func<string, CancellationToken, Task<string>> promptHandler)
+    {
+        _options = options;
+        _httpClient = httpClient;
+        _captureService = captureService;
+        _promptHandler = promptHandler;
+        _baseUrl = $"https://api.telegram.org/bot{_options.TelegramBotToken.Trim()}";
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        if (_started)
+        {
+            return;
+        }
+
+        _started = true;
+        TerminalUi.WriteInfo("Telegram bot habilitado. Iniciando polling...");
+
+        while (!cancellationToken.IsCancellationRequested)
+        {
+            try
+            {
+                var updates = await GetUpdatesAsync(cancellationToken);
+                foreach (var update in updates)
+                {
+                    _updateOffset = Math.Max(_updateOffset, update.UpdateId + 1);
+                    await HandleUpdateAsync(update, cancellationToken);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                TerminalUi.WriteWarning($"Telegram bot: falha no polling ({ex.Message}). Novo ciclo em 3s.");
+                await Task.Delay(3000, cancellationToken);
+            }
+        }
+    }
+
+    private async Task HandleUpdateAsync(TelegramUpdate update, CancellationToken cancellationToken)
+    {
+        var message = update.Message;
+        if (message is null || string.IsNullOrWhiteSpace(message.Text))
+        {
+            return;
+        }
+
+        if (!IsAllowedChat(message.ChatId))
+        {
+            return;
+        }
+
+        var incomingText = message.Text.Trim();
+        TerminalUi.WriteInfo($"Telegram [{message.ChatId}]: {incomingText}");
+
+        if (incomingText.Equals("/start", StringComparison.OrdinalIgnoreCase) ||
+            incomingText.Equals("/help", StringComparison.OrdinalIgnoreCase))
+        {
+            await SendMessageAsync(message.ChatId,
+                "Comandos:\n" +
+                "/screenshot - envia a captura atual da tela\n" +
+                "/status - confirma que o agente esta online\n" +
+                "Qualquer outra mensagem sera tratada como tarefa para o agente.",
+                cancellationToken);
+            return;
+        }
+
+        if (incomingText.Equals("/status", StringComparison.OrdinalIgnoreCase))
+        {
+            await SendMessageAsync(message.ChatId, "Agente online e pronto.", cancellationToken);
+            return;
+        }
+
+        if (incomingText.Equals("/screenshot", StringComparison.OrdinalIgnoreCase))
+        {
+            await SendScreenshotAsync(message.ChatId, cancellationToken);
+            return;
+        }
+
+        await SendMessageAsync(message.ChatId, "Recebido. Executando tarefa...", cancellationToken);
+        string answer;
+        try
+        {
+            answer = await _promptHandler(incomingText, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            answer = $"Falha ao processar tarefa: {ex.Message}";
+        }
+
+        await SendMessageAsync(message.ChatId, Truncate(answer, 3500), cancellationToken);
+    }
+
+    private async Task SendScreenshotAsync(long chatId, CancellationToken cancellationToken)
+    {
+        try
+        {
+            var frame = _captureService.Capture(_options.FrameMaxWidth);
+            using var formData = new MultipartFormDataContent();
+            formData.Add(new StringContent(chatId.ToString()), "chat_id");
+            formData.Add(new StringContent("Captura atual da tela."), "caption");
+
+            var photoContent = new ByteArrayContent(frame.PngBytes);
+            photoContent.Headers.ContentType = new MediaTypeHeaderValue(frame.MimeType);
+            formData.Add(photoContent, "photo", "screenshot.jpg");
+
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/sendPhoto")
+            {
+                Content = formData
+            };
+
+            using var response = await _httpClient.SendAsync(request, cancellationToken);
+            var body = await response.Content.ReadAsStringAsync(cancellationToken);
+            if (!response.IsSuccessStatusCode)
+            {
+                throw new InvalidOperationException($"Telegram sendPhoto {(int)response.StatusCode}: {Trim(body, 240)}");
+            }
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            await SendMessageAsync(chatId, $"Falha ao capturar/enviar tela: {ex.Message}", cancellationToken);
+        }
+    }
+
+    private async Task<List<TelegramUpdate>> GetUpdatesAsync(CancellationToken cancellationToken)
+    {
+        var payload = new
+        {
+            offset = _updateOffset,
+            timeout = 25,
+            allowed_updates = new[] { "message" }
+        };
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/getUpdates")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        var body = await response.Content.ReadAsStringAsync(cancellationToken);
+        if (!response.IsSuccessStatusCode)
+        {
+            throw new InvalidOperationException($"Telegram getUpdates {(int)response.StatusCode}: {Trim(body, 240)}");
+        }
+
+        using var doc = JsonDocument.Parse(body);
+        var root = doc.RootElement;
+        if (!root.TryGetProperty("ok", out var okNode) || !okNode.GetBoolean())
+        {
+            return [];
+        }
+
+        if (!root.TryGetProperty("result", out var resultNode) || resultNode.ValueKind != JsonValueKind.Array)
+        {
+            return [];
+        }
+
+        var list = new List<TelegramUpdate>();
+        foreach (var item in resultNode.EnumerateArray())
+        {
+            if (!item.TryGetProperty("update_id", out var updateIdNode) || !updateIdNode.TryGetInt64(out var updateId))
+            {
+                continue;
+            }
+
+            if (!item.TryGetProperty("message", out var messageNode) || messageNode.ValueKind != JsonValueKind.Object)
+            {
+                continue;
+            }
+
+            if (!messageNode.TryGetProperty("chat", out var chatNode) ||
+                !chatNode.TryGetProperty("id", out var chatIdNode) ||
+                !chatIdNode.TryGetInt64(out var chatId))
+            {
+                continue;
+            }
+
+            var text = messageNode.TryGetProperty("text", out var textNode) && textNode.ValueKind == JsonValueKind.String
+                ? textNode.GetString()
+                : null;
+
+            list.Add(new TelegramUpdate
+            {
+                UpdateId = updateId,
+                Message = new TelegramMessage
+                {
+                    ChatId = chatId,
+                    Text = text
+                }
+            });
+        }
+
+        return list;
+    }
+
+    private async Task SendMessageAsync(long chatId, string text, CancellationToken cancellationToken)
+    {
+        var payload = new
+        {
+            chat_id = chatId,
+            text
+        };
+
+        using var request = new HttpRequestMessage(HttpMethod.Post, $"{_baseUrl}/sendMessage")
+        {
+            Content = new StringContent(JsonSerializer.Serialize(payload), Encoding.UTF8, "application/json")
+        };
+
+        using var response = await _httpClient.SendAsync(request, cancellationToken);
+        _ = await response.Content.ReadAsStringAsync(cancellationToken);
+    }
+
+    private bool IsAllowedChat(long chatId)
+    {
+        if (string.IsNullOrWhiteSpace(_options.TelegramAllowedChatId))
+        {
+            return true;
+        }
+
+        return long.TryParse(_options.TelegramAllowedChatId, out var allowedId) && allowedId == chatId;
+    }
+
+    private static string Trim(string text, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var value = text.Trim();
+        return value.Length <= maxLen ? value : value[..maxLen];
+    }
+
+    private static string Truncate(string text, int maxLen)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return "Sem resposta.";
+        }
+
+        return text.Length <= maxLen ? text : text[..maxLen];
+    }
+
+    public void Dispose()
+    {
+    }
+
+    private sealed class TelegramUpdate
+    {
+        public required long UpdateId { get; init; }
+        public TelegramMessage? Message { get; init; }
+    }
+
+    private sealed class TelegramMessage
+    {
+        public required long ChatId { get; init; }
+        public string? Text { get; init; }
+    }
+}

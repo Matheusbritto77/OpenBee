@@ -1,0 +1,29 @@
+# Build artifacts
+bin/
+obj/
+out/
+publish/
+
+# IDE
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+
+# Logs and local runtime files
+*.log
+crash.log
+boot_error.log
+run.stdout.log
+run.stderr.log
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Local config overrides (keep templates tracked)
+appsettings.Local.json
+*.secrets.json

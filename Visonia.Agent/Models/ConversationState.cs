@@ -14,7 +14,7 @@ public sealed class ConversationState
         Add("assistant", text);
     }
 
-    public string RenderForModel(int maxMessages = 12, int maxTotalChars = 4000)
+    public string RenderForModel(int maxMessages = 12, int maxTotalChars = 4000, int maxApproxTokens = 1200)
     {
         if (_messages.Count == 0)
         {
@@ -22,17 +22,33 @@ public sealed class ConversationState
         }
 
         var selected = _messages.TakeLast(Math.Max(1, maxMessages)).ToArray();
-        var lines = selected
-            .Select(message => $"{message.Role}: {message.Text}")
-            .ToList();
+        var lines = new List<string>();
+        var usedChars = 0;
+        var usedTokens = 0;
 
-        var output = string.Join(Environment.NewLine, lines);
-        if (output.Length <= maxTotalChars)
+        for (var i = selected.Length - 1; i >= 0; i--)
         {
-            return output;
+            var line = $"{selected[i].Role}: {selected[i].Text}";
+            var lineChars = line.Length + Environment.NewLine.Length;
+            var lineTokens = ApproximateTokens(line);
+            if (lines.Count > 0 && (usedChars + lineChars > maxTotalChars || usedTokens + lineTokens > maxApproxTokens))
+            {
+                break;
+            }
+
+            lines.Insert(0, line);
+            usedChars += lineChars;
+            usedTokens += lineTokens;
         }
 
-        return output[^maxTotalChars..];
+        if (lines.Count == 0)
+        {
+            var last = selected[^1];
+            var fallback = $"{last.Role}: {last.Text}";
+            return fallback.Length <= maxTotalChars ? fallback : fallback[^maxTotalChars..];
+        }
+
+        return string.Join(Environment.NewLine, lines);
     }
 
     private void Add(string role, string text)
@@ -49,10 +65,20 @@ public sealed class ConversationState
             Timestamp = DateTimeOffset.UtcNow
         });
 
-        if (_messages.Count > 50)
+        if (_messages.Count > 250)
         {
             _messages.RemoveAt(0);
         }
+    }
+
+    private static int ApproximateTokens(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return 0;
+        }
+
+        return Math.Max(1, (int)Math.Ceiling(text.Length / 4.0));
     }
 }
 

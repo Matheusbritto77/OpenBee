@@ -23,6 +23,10 @@ public sealed class InputControlService : IDisposable
     private const uint KeyeventfUnicode = 0x0004;
 
     private static bool _messageFilterApplied;
+    private const int InterClickDelayMs = 70;
+    private const int RightClickHoldMs = 45;
+    private const int WheelStep = 120;
+    private const int WheelStepDelayMs = 12;
 
     private static readonly Dictionary<string, ushort> KnownVirtualKeys = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -42,7 +46,9 @@ public sealed class InputControlService : IDisposable
         ["HOME"] = 0x24,
         ["END"] = 0x23,
         ["PGUP"] = 0x21,
+        ["PAGEUP"] = 0x21,
         ["PGDN"] = 0x22,
+        ["PAGEDOWN"] = 0x22,
         ["UP"] = 0x26,
         ["DOWN"] = 0x28,
         ["LEFT"] = 0x25,
@@ -137,11 +143,16 @@ public sealed class InputControlService : IDisposable
         for (var i = 0; i < clampedCount; i++)
         {
             MouseDown(button);
+            if (button == MouseButton.Right)
+            {
+                Thread.Sleep(RightClickHoldMs);
+            }
+
             MouseUp(button);
 
             if (i + 1 < clampedCount)
             {
-                Thread.Sleep(65);
+                Thread.Sleep(InterClickDelayMs);
             }
         }
     }
@@ -171,12 +182,12 @@ public sealed class InputControlService : IDisposable
 
     public void ScrollVertical(int delta)
     {
-        SendMouseInput(MouseeventfWheel, unchecked((uint)delta));
+        SendWheelInput(MouseeventfWheel, delta);
     }
 
     public void ScrollHorizontal(int delta)
     {
-        SendMouseInput(MouseeventfHWheel, unchecked((uint)delta));
+        SendWheelInput(MouseeventfHWheel, delta);
     }
 
     public void TypeText(string text)
@@ -263,13 +274,30 @@ public sealed class InputControlService : IDisposable
         var normalized = (token ?? "left").Trim().ToLowerInvariant();
         button = normalized switch
         {
+            "lmb" => MouseButton.Left,
+            "left_click" => MouseButton.Left,
+            "leftclick" => MouseButton.Left,
+            "esquerdo" => MouseButton.Left,
+            "botao_esquerdo" => MouseButton.Left,
             "left" => MouseButton.Left,
+            "rmb" => MouseButton.Right,
+            "right_click" => MouseButton.Right,
+            "rightclick" => MouseButton.Right,
+            "direito" => MouseButton.Right,
+            "botao_direito" => MouseButton.Right,
             "right" => MouseButton.Right,
+            "mmb" => MouseButton.Middle,
+            "middle_click" => MouseButton.Middle,
+            "middleclick" => MouseButton.Middle,
+            "meio" => MouseButton.Middle,
             "middle" => MouseButton.Middle,
             _ => MouseButton.Left
         };
 
-        return normalized is "left" or "right" or "middle";
+        return normalized is
+            "left" or "lmb" or "left_click" or "leftclick" or "esquerdo" or "botao_esquerdo"
+            or "right" or "rmb" or "right_click" or "rightclick" or "direito" or "botao_direito"
+            or "middle" or "mmb" or "middle_click" or "middleclick" or "meio";
     }
 
     public static bool TryResolveVirtualKey(string token, out ushort vkCode)
@@ -398,6 +426,30 @@ public sealed class InputControlService : IDisposable
         {
             // Fallback: mouse_event legado (bypass UIPI em alguns cenários)
             NativeMethods.mouse_event(mouseFlags, 0, 0, mouseData, UIntPtr.Zero);
+        }
+    }
+
+    private static void SendWheelInput(uint wheelFlag, int delta)
+    {
+        if (delta == 0)
+        {
+            return;
+        }
+
+        var remaining = delta;
+        while (remaining != 0)
+        {
+            var step = remaining > 0
+                ? Math.Min(WheelStep, remaining)
+                : Math.Max(-WheelStep, remaining);
+
+            SendMouseInput(wheelFlag, unchecked((uint)step));
+            remaining -= step;
+
+            if (remaining != 0)
+            {
+                Thread.Sleep(WheelStepDelayMs);
+            }
         }
     }
 

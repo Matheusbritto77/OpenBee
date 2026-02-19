@@ -12,6 +12,8 @@ public sealed class OpenAiToolAgentClient
     private readonly AgentOptions _options;
     private readonly string _endpoint;
     private readonly object[] _toolDefinitions;
+    private readonly bool _useCodexCli;
+    private readonly string _workingDirectory;
 
     public OpenAiToolAgentClient(HttpClient httpClient, AgentOptions options)
     {
@@ -19,6 +21,8 @@ public sealed class OpenAiToolAgentClient
         _options = options;
         _endpoint = $"{options.ApiBaseUrl.TrimEnd('/')}/chat/completions";
         _toolDefinitions = BuildToolDefinitions();
+        _useCodexCli = string.Equals(options.AuthMode, "codex_cli", StringComparison.OrdinalIgnoreCase);
+        _workingDirectory = Environment.CurrentDirectory;
     }
 
     public async Task<AgentModelResponse> CreateTurnAsync(
@@ -29,6 +33,17 @@ public sealed class OpenAiToolAgentClient
         FrameObservation observation,
         CancellationToken cancellationToken)
     {
+        if (_useCodexCli)
+        {
+            return await CreateTurnViaCodexCliAsync(
+                userPrompt,
+                conversationContext,
+                turnIndex,
+                previousToolResults,
+                observation,
+                cancellationToken);
+        }
+
         var payload = new
         {
             model = _options.Model,
@@ -52,6 +67,174 @@ public sealed class OpenAiToolAgentClient
 
         var responseBody = await SendAsync(payload, cancellationToken);
         return ParseResponse(responseBody);
+    }
+
+    private async Task<AgentModelResponse> CreateTurnViaCodexCliAsync(
+        string userPrompt,
+        string conversationContext,
+        int turnIndex,
+        IReadOnlyList<ToolExecutionResult> previousToolResults,
+        FrameObservation observation,
+        CancellationToken cancellationToken)
+    {
+        var latest = observation.Latest;
+        var (cursorX, cursorY) = latest.CursorNormalized();
+        var observationText = BuildObservationText(turnIndex, previousToolResults, latest, cursorX, cursorY);
+        var prompt = BuildCodexCliPrompt(userPrompt, conversationContext, observationText);
+
+        var tempFiles = new List<string>();
+        try
+        {
+            foreach (var frame in observation.Frames.Take(1))
+            {
+                var path = Path.Combine(Path.GetTempPath(), $"openbee_frame_{Guid.NewGuid():N}.jpg");
+                await File.WriteAllBytesAsync(path, frame.PngBytes, cancellationToken);
+                tempFiles.Add(path);
+            }
+
+            var raw = await CodexCliService.RunExecAsync(
+                workingDirectory: _workingDirectory,
+                configuredExecutable: _options.CodexCliExecutable,
+                model: _options.Model,
+                prompt: prompt,
+                imagePaths: tempFiles,
+                timeoutSeconds: _options.HttpTimeoutSeconds,
+                cancellationToken: cancellationToken);
+
+            return ParseCodexCliResponse(raw);
+        }
+        finally
+        {
+            foreach (var file in tempFiles)
+            {
+                if (File.Exists(file))
+                {
+                    try { File.Delete(file); } catch { }
+                }
+            }
+        }
+    }
+
+    private AgentModelResponse ParseCodexCliResponse(string raw)
+    {
+        var cleaned = StripMarkdownFences(raw).Trim();
+        if (string.IsNullOrWhiteSpace(cleaned))
+        {
+            return new AgentModelResponse
+            {
+                ResponseId = $"codexcli_{Guid.NewGuid():N}",
+                OutputText = string.Empty,
+                ToolCalls = Array.Empty<AgentToolCall>()
+            };
+        }
+
+        try
+        {
+            using var doc = JsonDocument.Parse(cleaned);
+            var root = doc.RootElement;
+
+            var outputText = root.TryGetProperty("output_text", out var textNode) && textNode.ValueKind == JsonValueKind.String
+                ? textNode.GetString() ?? string.Empty
+                : string.Empty;
+
+            var calls = new List<AgentToolCall>();
+            if (root.TryGetProperty("tool_calls", out var callsNode) && callsNode.ValueKind == JsonValueKind.Array)
+            {
+                foreach (var item in callsNode.EnumerateArray())
+                {
+                    if (item.ValueKind != JsonValueKind.Object)
+                    {
+                        continue;
+                    }
+
+                    var name = item.TryGetProperty("name", out var nameNode) && nameNode.ValueKind == JsonValueKind.String
+                        ? nameNode.GetString() ?? string.Empty
+                        : string.Empty;
+                    if (string.IsNullOrWhiteSpace(name))
+                    {
+                        continue;
+                    }
+
+                    var argsJson = "{}";
+                    if (item.TryGetProperty("arguments", out var argsNode))
+                    {
+                        argsJson = argsNode.ValueKind == JsonValueKind.String
+                            ? argsNode.GetString() ?? "{}"
+                            : argsNode.GetRawText();
+                    }
+
+                    calls.Add(new AgentToolCall
+                    {
+                        CallId = $"codexcli_{Guid.NewGuid():N}",
+                        Name = name.Trim(),
+                        ArgumentsJson = string.IsNullOrWhiteSpace(argsJson) ? "{}" : argsJson
+                    });
+                }
+            }
+
+            return new AgentModelResponse
+            {
+                ResponseId = $"codexcli_{Guid.NewGuid():N}",
+                OutputText = outputText,
+                ToolCalls = calls
+            };
+        }
+        catch (JsonException)
+        {
+            return new AgentModelResponse
+            {
+                ResponseId = $"codexcli_{Guid.NewGuid():N}",
+                OutputText = cleaned,
+                ToolCalls = Array.Empty<AgentToolCall>()
+            };
+        }
+    }
+
+    private string BuildCodexCliPrompt(string userPrompt, string conversationContext, string observationText)
+    {
+        return $$"""
+        {{BuildSystemPrompt(userPrompt, conversationContext)}}
+
+        OBSERVACAO DO TURNO:
+        {{observationText}}
+
+        PROTOCOLO DE RESPOSTA (OBRIGATORIO):
+        - Responda SOMENTE com JSON valido (sem markdown).
+        - Formato exato:
+          {
+            "output_text": "texto curto com a microetapa atual",
+            "tool_calls": [
+              {
+                "name": "mouse_click",
+                "arguments": { "x": 0.5, "y": 0.5 }
+              }
+            ]
+          }
+        - output_text deve indicar progresso incremental (ex: "Etapa 2/5: validar carregamento").
+        - Se nao precisar tool, retorne "tool_calls": [].
+        - Para finalizar tarefa, use tool name "finish_task" com arguments {"summary":"..."}.
+        - Use apenas tools listadas abaixo:
+          vision_get_frames, vision_zoom, mouse_move, mouse_click, mouse_down, mouse_up, mouse_drag, mouse_scroll,
+          keyboard_type, keyboard_hotkey, keyboard_key, wait, finish_task.
+        - Nao invente nomes de tool.
+        """; 
+    }
+
+    private static string StripMarkdownFences(string value)
+    {
+        var trimmed = value.Trim();
+        if (!trimmed.StartsWith("```", StringComparison.Ordinal))
+        {
+            return trimmed;
+        }
+
+        var lines = trimmed.Split('\n');
+        if (lines.Length < 3)
+        {
+            return trimmed;
+        }
+
+        return string.Join('\n', lines.Skip(1).Take(lines.Length - 2)).Trim();
     }
 
     private async Task<string> SendAsync(object payload, CancellationToken cancellationToken)
@@ -216,7 +399,7 @@ public sealed class OpenAiToolAgentClient
         IReadOnlyList<ToolExecutionResult> previousToolResults,
         FrameObservation observation)
     {
-        var frames = observation.Frames.Take(3).ToArray();
+        var frames = observation.Frames.Take(1).ToArray();
         if (frames.Length == 0)
         {
             throw new InvalidOperationException("Observation sem frames.");
@@ -275,7 +458,7 @@ public sealed class OpenAiToolAgentClient
         Mapeamento para pixel absoluto:
         - abs_x = {{latest.VirtualLeft}} + round(x * ({{latest.SourceWidth}} - 1))
         - abs_y = {{latest.VirtualTop}} + round(y * ({{latest.SourceHeight}} - 1))
-        Foram anexados exatamente 3 frames desta observacao (prints sequenciais da tela).
+        Foi anexado 1 frame desta observacao.
 
         Resultado das tools anteriores:
         {{toolFeedback}}
@@ -297,10 +480,14 @@ public sealed class OpenAiToolAgentClient
         Regras operacionais:
         - Se a pergunta puder ser respondida so com texto, responda diretamente e nao chame tool.
         - Use tools apenas quando forem realmente necessarias para executar algo no desktop.
+        - Trabalhe em microetapas curtas e sequenciais (planejar -> agir -> validar). Nao tente resolver tudo em um unico salto.
+        - Mantenha continuidade: nao reinicie a tarefa do zero sem evidencia visual clara de falha.
+        - Evite repetir a mesma acao sem diagnostico (ex: digitar a mesma URL varias vezes seguidas).
+        - Antes de qualquer nova acao forte (novo clique/novo atalho), confira o estado atual dos frames e o ultimo resultado de tool.
         - As coordenadas x/y sao normalizadas entre 0 e 1.
         - coordinate_space="screen": x/y usam o frame completo atual.
         - coordinate_space="zoom": x/y usam o frame retornado por vision_zoom e o sistema converte para pixel real automaticamente.
-        - Use a tool vision_get_frames para consultar metadados dos 3 frames da chamada atual.
+        - Use a tool vision_get_frames para consultar metadados dos frames da chamada atual.
         - Evite atalhos destrutivos e textos desnecessariamente longos.
         - Nos frames, o cursor aparece destacado com um anel vermelho e crosshair amarelo.
 
@@ -317,12 +504,22 @@ public sealed class OpenAiToolAgentClient
         - Para menus dropdown, mire ligeiramente acima do centro vertical do item.
         - Use vision_zoom para ampliar areas com elementos muito pequenos antes de clicar.
         - Ao usar vision_zoom, passe zoom_id e coordinate_space="zoom" em mouse_move/mouse_click para manter coordenada real correta.
+        - Para menu de contexto, use mouse_click com button="right" (nao invente valores como "right_click").
+        - Para rolagem vertical, delta NEGATIVO desce a pagina e delta POSITIVO sobe.
+        - Para rolagem longa, prefira mouse_scroll com repeat (ex: delta=-480, repeat=4, ensure_focus=true).
+        - Sempre informe x/y na area de conteudo ao rolar para evitar foco em painel errado.
+        - Evite zigue-zague de scroll: nao inverter direcao imediatamente sem evidencia visual de excesso/falta de rolagem.
+        - Se precisar inverter direcao logo em seguida de forma intencional, use mouse_scroll com force_reverse=true.
 
         REGRAS CRITICAS DE VERIFICACAO (OBRIGATORIO):
+        - Fluxo obrigatorio apos acao que muda tela: wait(ms:2000-4000) -> vision_get_frames -> decidir proximo passo.
         - NUNCA chame finish_task imediatamente apos executar acoes. Sempre chame wait(ms:2000) primeiro e aguarde o proximo turno para verificar visualmente se a acao foi concluida com sucesso.
         - Antes de chamar finish_task, CONFIRME nos frames que o resultado esperado esta visivel na tela.
+        - Se a pagina aparentar "loading", "checking", "cloudflare", "spinner" ou transicao, priorize esperar e validar em vez de cancelar/reiniciar.
+        - Em carregamento lento, faca ate 3 ciclos de wait(ms:2000-4000)+validacao antes de tentar rota alternativa.
         - Se aparecer qualquer dialogo intermediario (confirmacao, aviso, permissao do sistema), interaja com ele antes de considerar a tarefa concluida.
-        - Se apos clicar/executar algo a tela nao mudou ou o resultado esperado nao esta visivel, tente novamente ou investigue o motivo.
+        - Se apos clicar/executar algo a tela nao mudou ou o resultado esperado nao esta visivel, investigue o motivo antes de repetir.
+        - So refaca etapas iniciais (ex: abrir navegador e digitar URL) se houver evidencias de contexto perdido (aba fechada, app errado, erro explicito).
         - Somente chame finish_task quando VISUALMENTE CONFIRMAR que a tarefa foi completada com sucesso no frame atual.
         - Se nao conseguir confirmar visualmente, descreva o que esta vendo e tente resolver antes de desistir.
         - NAO tente interagir com prompts UAC (User Account Control). Se o desktop ficar indisponivel, o sistema ira pausar automaticamente e pedir ao usuario para resolver.
@@ -335,7 +532,7 @@ public sealed class OpenAiToolAgentClient
         [
             BuildTool(
                 "vision_get_frames",
-                "Retorna metadados dos 3 frames atuais (resolucoes, timestamps e cursor).",
+                "Retorna metadados dos frames atuais (resolucoes, timestamps e cursor).",
                 """
                 {
                   "type": "object",
@@ -439,14 +636,22 @@ public sealed class OpenAiToolAgentClient
                 """),
             BuildTool(
                 "mouse_scroll",
-                "Scroll vertical ou horizontal.",
+                "Scroll vertical ou horizontal no ponto atual do cursor, ou em x/y especificos.",
                 """
                 {
                   "type": "object",
                   "additionalProperties": false,
                   "properties": {
-                    "delta": { "type": "integer", "minimum": -2400, "maximum": 2400 },
-                    "axis": { "type": "string", "enum": ["vertical", "horizontal"] }
+                    "delta": { "type": "integer", "minimum": -9600, "maximum": 9600, "description": "Vertical: negativo desce, positivo sobe. Horizontal segue o padrao do Windows." },
+                    "axis": { "type": "string", "enum": ["vertical", "horizontal"] },
+                    "x": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opcional. Se enviado com y, move para esta coordenada antes de rolar." },
+                    "y": { "type": "number", "minimum": 0, "maximum": 1, "description": "Opcional. Se enviado com x, move para esta coordenada antes de rolar." },
+                    "coordinate_space": { "type": "string", "enum": ["screen", "zoom"], "description": "screen=frame completo (padrao), zoom=frame retornado por vision_zoom" },
+                    "zoom_id": { "type": "string", "description": "ID retornado por vision_zoom quando coordinate_space='zoom'." },
+                    "ensure_focus": { "type": "boolean", "description": "Opcional. Se true (padrao recomendado), faz clique esquerdo antes do scroll para focar a janela/area." },
+                    "repeat": { "type": "integer", "minimum": 1, "maximum": 30, "description": "Repete a rolagem varias vezes para avancar paginas longas." },
+                    "step_delay_ms": { "type": "integer", "minimum": 0, "maximum": 1000, "description": "Intervalo entre repeticoes de scroll." },
+                    "force_reverse": { "type": "boolean", "description": "Quando true, permite inverter direcao imediatamente sem estabilizacao automatica." }
                   },
                   "required": ["delta"]
                 }

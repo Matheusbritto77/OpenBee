@@ -6,7 +6,7 @@ namespace OpenBee.Agent.Services;
 
 public sealed class AgentRunner
 {
-    private const int VisionFramesPerTurn = 3;
+    private const int VisionFramesPerTurn = 1;
     private const int MinTurnsBeforeFinish = 1;
     private const int MaxDesktopUnavailableRetries = 60;
     private const int DesktopUnavailableWaitMs = 2000;
@@ -39,11 +39,10 @@ public sealed class AgentRunner
 
     public async Task<AgentTurnResult> RunAsync(
         string userPrompt,
-        ConversationState conversation,
+        string conversationContext,
         CancellationToken cancellationToken)
     {
         var effectivePrompt = string.IsNullOrWhiteSpace(userPrompt) ? _options.Mission : userPrompt.Trim();
-        var conversationContext = conversation.RenderForModel();
         var assistantText = string.Empty;
         var lastActionTurn = 0;
 
@@ -100,7 +99,10 @@ public sealed class AgentRunner
                 TerminalUi.WriteAiPlan(modelResponse.OutputText);
             }
 
-            var toolCalls = modelResponse.ToolCalls.Take(_options.MaxToolCallsPerTurn).ToArray();
+            var perTurnLimit = _options.MaxToolCallsPerTurn;
+            var toolCalls = perTurnLimit <= 0
+                ? modelResponse.ToolCalls.ToArray()
+                : modelResponse.ToolCalls.Take(perTurnLimit).ToArray();
             var hasDesktopActionThisTurn = false;
 
             foreach (var toolCall in toolCalls)
@@ -173,7 +175,7 @@ public sealed class AgentRunner
                 lastActionTurn = turn;
             }
 
-            if (modelResponse.ToolCalls.Count > toolCalls.Length)
+            if (perTurnLimit > 0 && modelResponse.ToolCalls.Count > toolCalls.Length)
             {
                 TerminalUi.WriteWarning($"{modelResponse.ToolCalls.Count - toolCalls.Length} tool calls ignoradas por limite.");
             }

@@ -64,7 +64,7 @@ public sealed class ToolSafetyPolicy
             var now = DateTimeOffset.UtcNow;
             CleanupOldActions(now);
 
-            if (_actionTimestamps.Count >= _options.MaxActionsPerMinute)
+            if (_options.MaxActionsPerMinute > 0 && _actionTimestamps.Count >= _options.MaxActionsPerMinute)
             {
                 reason = "limite de acoes por minuto atingido";
                 return false;

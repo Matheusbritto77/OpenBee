@@ -1,6 +1,7 @@
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
+using System.Threading.Channels;
 using OpenBee.Agent.Configuration;
 
 namespace OpenBee.Agent.Services;
@@ -14,6 +15,12 @@ public sealed class TelegramBotService : IDisposable
     private long _updateOffset;
     private bool _started;
     private readonly string _baseUrl;
+    private readonly Channel<TelegramPromptRequest> _promptQueue = Channel.CreateUnbounded<TelegramPromptRequest>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private readonly Channel<TelegramScreenshotRequest> _screenshotQueue = Channel.CreateUnbounded<TelegramScreenshotRequest>(
+        new UnboundedChannelOptions { SingleReader = true, SingleWriter = false });
+    private Task? _promptWorkerTask;
+    private Task? _screenshotWorkerTask;
 
     public TelegramBotService(
         AgentOptions options,
@@ -37,26 +44,46 @@ public sealed class TelegramBotService : IDisposable
 
         _started = true;
         TerminalUi.WriteInfo("Telegram bot habilitado. Iniciando polling...");
+        _promptWorkerTask = Task.Run(() => ProcessPromptQueueAsync(cancellationToken), cancellationToken);
+        _screenshotWorkerTask = Task.Run(() => ProcessScreenshotQueueAsync(cancellationToken), cancellationToken);
 
-        while (!cancellationToken.IsCancellationRequested)
+        try
         {
-            try
+            while (!cancellationToken.IsCancellationRequested)
             {
-                var updates = await GetUpdatesAsync(cancellationToken);
-                foreach (var update in updates)
+                try
                 {
-                    _updateOffset = Math.Max(_updateOffset, update.UpdateId + 1);
-                    await HandleUpdateAsync(update, cancellationToken);
+                    var updates = await GetUpdatesAsync(cancellationToken);
+                    foreach (var update in updates)
+                    {
+                        _updateOffset = Math.Max(_updateOffset, update.UpdateId + 1);
+                        await HandleUpdateAsync(update, cancellationToken);
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    TerminalUi.WriteWarning($"Telegram bot: falha no polling ({ex.Message}). Novo ciclo em 3s.");
+                    await Task.Delay(3000, cancellationToken);
                 }
             }
-            catch (OperationCanceledException)
+        }
+        finally
+        {
+            _promptQueue.Writer.TryComplete();
+            _screenshotQueue.Writer.TryComplete();
+
+            if (_promptWorkerTask is not null)
             {
-                break;
+                await IgnoreCancellationAsync(_promptWorkerTask);
             }
-            catch (Exception ex)
+
+            if (_screenshotWorkerTask is not null)
             {
-                TerminalUi.WriteWarning($"Telegram bot: falha no polling ({ex.Message}). Novo ciclo em 3s.");
-                await Task.Delay(3000, cancellationToken);
+                await IgnoreCancellationAsync(_screenshotWorkerTask);
             }
         }
     }
@@ -97,26 +124,53 @@ public sealed class TelegramBotService : IDisposable
 
         if (incomingText.Equals("/screenshot", StringComparison.OrdinalIgnoreCase))
         {
-            await SendScreenshotAsync(message.ChatId, cancellationToken);
+            await _screenshotQueue.Writer.WriteAsync(
+                new TelegramScreenshotRequest
+                {
+                    ChatId = message.ChatId
+                },
+                cancellationToken);
             return;
         }
 
         await SendMessageAsync(message.ChatId, "Recebido. Executando tarefa...", cancellationToken);
-        string answer;
-        try
-        {
-            answer = await _promptHandler(incomingText, cancellationToken);
-        }
-        catch (OperationCanceledException)
-        {
-            throw;
-        }
-        catch (Exception ex)
-        {
-            answer = $"Falha ao processar tarefa: {ex.Message}";
-        }
+        await _promptQueue.Writer.WriteAsync(
+            new TelegramPromptRequest
+            {
+                ChatId = message.ChatId,
+                Prompt = incomingText
+            },
+            cancellationToken);
+    }
 
-        await SendMessageAsync(message.ChatId, Truncate(answer, 3500), cancellationToken);
+    private async Task ProcessPromptQueueAsync(CancellationToken cancellationToken)
+    {
+        await foreach (var request in _promptQueue.Reader.ReadAllAsync(cancellationToken))
+        {
+            string answer;
+            try
+            {
+                answer = await _promptHandler(request.Prompt, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                answer = $"Falha ao processar tarefa: {ex.Message}";
+            }
+
+            await SendMessageAsync(request.ChatId, Truncate(answer, 3500), cancellationToken);
+        }
+    }
+
+    private async Task ProcessScreenshotQueueAsync(CancellationToken cancellationToken)
+    {
+        await foreach (var request in _screenshotQueue.Reader.ReadAllAsync(cancellationToken))
+        {
+            await SendScreenshotAsync(request.ChatId, cancellationToken);
+        }
     }
 
     private async Task SendScreenshotAsync(long chatId, CancellationToken cancellationToken)
@@ -273,6 +327,17 @@ public sealed class TelegramBotService : IDisposable
     {
     }
 
+    private static async Task IgnoreCancellationAsync(Task task)
+    {
+        try
+        {
+            await task;
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
     private sealed class TelegramUpdate
     {
         public required long UpdateId { get; init; }
@@ -283,5 +348,16 @@ public sealed class TelegramBotService : IDisposable
     {
         public required long ChatId { get; init; }
         public string? Text { get; init; }
+    }
+
+    private sealed class TelegramPromptRequest
+    {
+        public required long ChatId { get; init; }
+        public required string Prompt { get; init; }
+    }
+
+    private sealed class TelegramScreenshotRequest
+    {
+        public required long ChatId { get; init; }
     }
 }

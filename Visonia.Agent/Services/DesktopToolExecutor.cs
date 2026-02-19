@@ -16,6 +16,8 @@ public sealed class DesktopToolExecutor
     private readonly ScreenCaptureService _capture;
     private readonly ToolSafetyPolicy _safetyPolicy;
     private ZoomContext? _lastZoomContext;
+    private DateTimeOffset _lastVerticalScrollAt = DateTimeOffset.MinValue;
+    private int _lastVerticalScrollSign;
 
     private sealed class ZoomContext
     {
@@ -229,20 +231,111 @@ public sealed class DesktopToolExecutor
 
             case "mouse_scroll":
                 {
-                    var delta = ReadInt(args, "delta", 0);
+                    var requestedDelta = ReadInt(args, "delta", 0);
                     var axis = ReadString(args, "axis", "vertical").Trim().ToLowerInvariant();
+                    var hasX = TryReadDouble(args, "x", out var x);
+                    var hasY = TryReadDouble(args, "y", out var y);
+                    var coordinateSpace = ReadCoordinateSpace(args);
+                    var requestedZoomId = ReadString(args, "zoom_id", string.Empty);
+                    var ensureFocus = ReadBool(args, "ensure_focus", true);
+                    var repeat = Math.Clamp(ReadInt(args, "repeat", 1), 1, 30);
+                    var stepDelayMs = Math.Clamp(ReadInt(args, "step_delay_ms", 40), 0, 1000);
+                    var forceReverse = ReadBool(args, "force_reverse", false);
+
+                    if (requestedDelta == 0)
+                    {
+                        return Result(toolCall, new { ok = false, error = "delta nao pode ser zero" }, false);
+                    }
+
+                    var delta = NormalizeWheelDelta(requestedDelta);
+                    var stabilizedDirection = false;
+                    Point? movedTo = null;
+                    double? resolvedX = null;
+                    double? resolvedY = null;
+
+                    if (hasX && hasY)
+                    {
+                        var point = coordinateSpace == CoordinateSpaceZoom
+                            ? ToAbsolutePointFromZoom(x, y, requestedZoomId)
+                            : ToAbsolutePoint(observation, x, y);
+                        await _input.MoveMouseSmoothAsync(point, _options.MouseMoveDurationMs, cancellationToken);
+                        movedTo = point;
+                        var normalized = CoordinateMapper.ToNormalized(observation.Latest, point.X, point.Y);
+                        resolvedX = normalized.X;
+                        resolvedY = normalized.Y;
+                    }
+
+                    if (ensureFocus)
+                    {
+                        _input.Click(MouseButton.Left, 1);
+                    }
 
                     if (axis == "horizontal")
                     {
-                        _input.ScrollHorizontal(delta);
+                        for (var i = 0; i < repeat; i++)
+                        {
+                            _input.ScrollHorizontal(delta);
+                            if (stepDelayMs > 0 && i + 1 < repeat)
+                            {
+                                await Task.Delay(stepDelayMs, cancellationToken);
+                            }
+                        }
                     }
                     else
                     {
-                        _input.ScrollVertical(delta);
+                        var now = DateTimeOffset.UtcNow;
+                        var currentSign = Math.Sign(delta);
+                        if (currentSign != 0
+                            && _lastVerticalScrollSign != 0
+                            && currentSign != _lastVerticalScrollSign
+                            && !forceReverse
+                            && (now - _lastVerticalScrollAt).TotalSeconds <= 6)
+                        {
+                            // Evita alternancia imediata de direcao (sobe/desce) que faz o agente "se perder".
+                            delta = Math.Abs(delta) * _lastVerticalScrollSign;
+                            stabilizedDirection = true;
+                        }
+
+                        for (var i = 0; i < repeat; i++)
+                        {
+                            _input.ScrollVertical(delta);
+                            if (stepDelayMs > 0 && i + 1 < repeat)
+                            {
+                                await Task.Delay(stepDelayMs, cancellationToken);
+                            }
+                        }
+
+                        _lastVerticalScrollSign = Math.Sign(delta);
+                        _lastVerticalScrollAt = now;
                         axis = "vertical";
                     }
 
-                    return Result(toolCall, new { ok = true, axis, delta }, false);
+                    return Result(
+                        toolCall,
+                        new
+                        {
+                            ok = true,
+                            axis,
+                            requested_delta = requestedDelta,
+                            applied_delta = delta,
+                            repeat,
+                            step_delay_ms = stepDelayMs,
+                            applied_total_delta = delta * repeat,
+                            stabilized_direction = stabilizedDirection,
+                            force_reverse = forceReverse,
+                            ensure_focus = ensureFocus,
+                            moved = movedTo is not null,
+                            requested_x = hasX ? x : (double?)null,
+                            requested_y = hasY ? y : (double?)null,
+                            requested_coordinate_space = hasX && hasY ? coordinateSpace : null,
+                            resolved_x = resolvedX,
+                            resolved_y = resolvedY,
+                            resolved_coordinate_space = movedTo is not null ? CoordinateSpaceScreen : null,
+                            zoom_id = coordinateSpace == CoordinateSpaceZoom ? _lastZoomContext?.ZoomId : null,
+                            absolute_x = movedTo?.X,
+                            absolute_y = movedTo?.Y
+                        },
+                        false);
                 }
 
             case "keyboard_type":
@@ -400,6 +493,27 @@ public sealed class DesktopToolExecutor
         return fallback;
     }
 
+    private static bool ReadBool(JsonElement node, string propertyName, bool fallback)
+    {
+        if (!node.TryGetProperty(propertyName, out var child))
+        {
+            return fallback;
+        }
+
+        if (child.ValueKind is JsonValueKind.True or JsonValueKind.False)
+        {
+            return child.GetBoolean();
+        }
+
+        if (child.ValueKind == JsonValueKind.String
+            && bool.TryParse(child.GetString(), out var parsed))
+        {
+            return parsed;
+        }
+
+        return fallback;
+    }
+
     private static int ReadInt(JsonElement node, string propertyName, int fallback)
     {
         if (node.TryGetProperty(propertyName, out var child))
@@ -471,5 +585,13 @@ public sealed class DesktopToolExecutor
             .Where(text => !string.IsNullOrWhiteSpace(text))
             .Select(text => text.Trim())
             .ToArray();
+    }
+
+    private static int NormalizeWheelDelta(int delta)
+    {
+        var sign = Math.Sign(delta);
+        var magnitude = Math.Abs(delta);
+        var ticks = Math.Max(1, (int)Math.Round(magnitude / 120.0, MidpointRounding.AwayFromZero));
+        return sign * ticks * 120;
     }
 }

@@ -56,6 +56,11 @@ public static class OptionsLoader
         options.DragHoldMs = ReadInt(node, nameof(options.DragHoldMs), options.DragHoldMs);
         options.AllowDangerousHotkeys = ReadBool(node, nameof(options.AllowDangerousHotkeys), options.AllowDangerousHotkeys);
         options.MaxTypedCharacters = ReadInt(node, nameof(options.MaxTypedCharacters), options.MaxTypedCharacters);
+        options.WebPanelEnabled = ReadBool(node, nameof(options.WebPanelEnabled), options.WebPanelEnabled);
+        options.WebPanelHost = ReadString(node, nameof(options.WebPanelHost), options.WebPanelHost);
+        options.WebPanelPort = ReadInt(node, nameof(options.WebPanelPort), options.WebPanelPort);
+        options.WebPanelOpenBrowserOnStart = ReadBool(node, nameof(options.WebPanelOpenBrowserOnStart), options.WebPanelOpenBrowserOnStart);
+        options.WebPanelTitle = ReadString(node, nameof(options.WebPanelTitle), options.WebPanelTitle);
         options.MoltBotEnabled = ReadBool(node, nameof(options.MoltBotEnabled), options.MoltBotEnabled);
         options.MoltBotUrl = ReadString(node, nameof(options.MoltBotUrl), options.MoltBotUrl);
         options.MoltBotToken = ReadString(node, nameof(options.MoltBotToken), options.MoltBotToken);
@@ -119,6 +124,11 @@ public static class OptionsLoader
         var memoryEnabled = Environment.GetEnvironmentVariable("MEMORY_ENABLED");
         var memoryDatabasePath = Environment.GetEnvironmentVariable("MEMORY_DATABASE_PATH");
         var memoryEmbeddingModel = Environment.GetEnvironmentVariable("MEMORY_EMBEDDING_MODEL");
+        var webPanelEnabled = Environment.GetEnvironmentVariable("WEB_PANEL_ENABLED");
+        var webPanelHost = Environment.GetEnvironmentVariable("WEB_PANEL_HOST");
+        var webPanelPort = Environment.GetEnvironmentVariable("WEB_PANEL_PORT");
+        var webPanelOpenBrowserOnStart = Environment.GetEnvironmentVariable("WEB_PANEL_OPEN_BROWSER_ON_START");
+        var webPanelTitle = Environment.GetEnvironmentVariable("WEB_PANEL_TITLE");
         var learningEnabled = Environment.GetEnvironmentVariable("LEARNING_ENABLED");
         var learningDatabasePath = Environment.GetEnvironmentVariable("LEARNING_DATABASE_PATH");
         var learningEvidencePath = Environment.GetEnvironmentVariable("LEARNING_EVIDENCE_PATH");
@@ -260,6 +270,32 @@ public static class OptionsLoader
         if (!string.IsNullOrWhiteSpace(memoryEmbeddingModel))
         {
             options.MemoryEmbeddingModel = memoryEmbeddingModel.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(webPanelEnabled) && bool.TryParse(webPanelEnabled, out var parsedWebPanelEnabled))
+        {
+            options.WebPanelEnabled = parsedWebPanelEnabled;
+        }
+
+        if (!string.IsNullOrWhiteSpace(webPanelHost))
+        {
+            options.WebPanelHost = webPanelHost.Trim();
+        }
+
+        if (!string.IsNullOrWhiteSpace(webPanelPort) && int.TryParse(webPanelPort, out var parsedWebPanelPort))
+        {
+            options.WebPanelPort = parsedWebPanelPort;
+        }
+
+        if (!string.IsNullOrWhiteSpace(webPanelOpenBrowserOnStart)
+            && bool.TryParse(webPanelOpenBrowserOnStart, out var parsedWebPanelOpenBrowserOnStart))
+        {
+            options.WebPanelOpenBrowserOnStart = parsedWebPanelOpenBrowserOnStart;
+        }
+
+        if (!string.IsNullOrWhiteSpace(webPanelTitle))
+        {
+            options.WebPanelTitle = webPanelTitle.Trim();
         }
 
         if (!string.IsNullOrWhiteSpace(learningEnabled) && bool.TryParse(learningEnabled, out var enabledLearning))

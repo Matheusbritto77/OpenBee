@@ -32,6 +32,11 @@ public sealed class AgentOptions
     public int DragHoldMs { get; set; } = 60;
     public bool AllowDangerousHotkeys { get; set; } = false;
     public int MaxTypedCharacters { get; set; } = 250;
+    public bool WebPanelEnabled { get; set; } = true;
+    public string WebPanelHost { get; set; } = "127.0.0.1";
+    public int WebPanelPort { get; set; } = 5089;
+    public bool WebPanelOpenBrowserOnStart { get; set; } = false;
+    public string WebPanelTitle { get; set; } = "OpenBee Control Panel";
     
     // MoltBot Node Config
     public bool MoltBotEnabled { get; set; } = false;

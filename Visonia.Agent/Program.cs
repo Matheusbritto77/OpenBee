@@ -24,6 +24,7 @@ public static class Program
 
         try
         {
+            var startedAt = DateTimeOffset.Now;
             TerminalUi.Initialize();
             TerminalUi.ShowSplash();
 
@@ -79,6 +80,33 @@ public static class Program
                 e.Cancel = true;
                 cancellation.Cancel();
             };
+
+            await using var webPanelService = new WebControlPanelService(
+                options,
+                Path.Combine(configDirectory, "appsettings.json"),
+                statusFactory: () => new
+                {
+                    appName = "OpenBee.Agent",
+                    version = "v1.0.0 (Honeycomb)",
+                    model = options.Model,
+                    authMode = options.AuthMode,
+                    mission = options.Mission,
+                    processName = Environment.ProcessPath is null ? "OpenBee.Agent" : Path.GetFileNameWithoutExtension(Environment.ProcessPath),
+                    processId = Environment.ProcessId,
+                    uptime = (DateTimeOffset.Now - startedAt).ToString(@"dd\.hh\:mm\:ss"),
+                    startedAt = startedAt,
+                    isBusy = runLock.CurrentCount == 0,
+                    learningEnabled = options.LearningEnabled,
+                    learningActive = learningState.IsActive,
+                    learningSessionId = learningState.SessionId,
+                    telegramEnabled = options.TelegramBotEnabled
+                },
+                screenshotFactory: () => captureService.Capture(options.FrameMaxWidth).PngBytes);
+
+            if (options.WebPanelEnabled)
+            {
+                webPanelService.Start(cancellation.Token);
+            }
 
             TerminalUi.ShowReady();
 
@@ -363,7 +391,8 @@ public static class Program
                     {
                         var result = await ExecuteTaskAsync(prompt, ct);
                         return result.AssistantText;
-                    });
+                    },
+                    isAgentBusy: () => runLock.CurrentCount == 0);
                 telegramTask = telegramBot.StartAsync(cancellation.Token);
             }
             else if (options.TelegramBotEnabled)

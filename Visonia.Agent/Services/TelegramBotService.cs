@@ -12,6 +12,7 @@ public sealed class TelegramBotService : IDisposable
     private readonly HttpClient _httpClient;
     private readonly ScreenCaptureService _captureService;
     private readonly Func<string, CancellationToken, Task<string>> _promptHandler;
+    private readonly Func<bool> _isAgentBusy;
     private long _updateOffset;
     private bool _started;
     private readonly string _baseUrl;
@@ -26,12 +27,14 @@ public sealed class TelegramBotService : IDisposable
         AgentOptions options,
         HttpClient httpClient,
         ScreenCaptureService captureService,
-        Func<string, CancellationToken, Task<string>> promptHandler)
+        Func<string, CancellationToken, Task<string>> promptHandler,
+        Func<bool> isAgentBusy)
     {
         _options = options;
         _httpClient = httpClient;
         _captureService = captureService;
         _promptHandler = promptHandler;
+        _isAgentBusy = isAgentBusy;
         _baseUrl = $"https://api.telegram.org/bot{_options.TelegramBotToken.Trim()}";
     }
 
@@ -133,6 +136,15 @@ public sealed class TelegramBotService : IDisposable
             return;
         }
 
+        if (_isAgentBusy())
+        {
+            await SendMessageAsync(
+                message.ChatId,
+                "OpenBee está executando uma tarefa agora. Durante execução, no Telegram só é permitido /screenshot (e /status).",
+                cancellationToken);
+            return;
+        }
+
         await SendMessageAsync(message.ChatId, "Recebido. Executando tarefa...", cancellationToken);
         await _promptQueue.Writer.WriteAsync(
             new TelegramPromptRequest
@@ -147,6 +159,15 @@ public sealed class TelegramBotService : IDisposable
     {
         await foreach (var request in _promptQueue.Reader.ReadAllAsync(cancellationToken))
         {
+            if (_isAgentBusy())
+            {
+                await SendMessageAsync(
+                    request.ChatId,
+                    "Comando ignorado: há uma tarefa em execução. Use /screenshot para acompanhar.",
+                    cancellationToken);
+                continue;
+            }
+
             string answer;
             try
             {
